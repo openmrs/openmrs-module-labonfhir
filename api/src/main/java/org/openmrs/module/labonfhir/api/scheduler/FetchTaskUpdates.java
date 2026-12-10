@@ -48,6 +48,7 @@ import org.openmrs.module.labonfhir.FhirConfig;
 import org.openmrs.module.labonfhir.LabOnFhirConfig;
 import org.openmrs.module.labonfhir.api.model.TaskRequest;
 import org.openmrs.module.labonfhir.api.service.LabOnFhirService;
+import org.openmrs.module.labonfhir.api.util.FormObsGroupResolver;
 import org.openmrs.scheduler.tasks.AbstractTask;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -114,6 +115,8 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	
 	@Autowired
 	private FhirPractitionerService practitionerService;
+	
+	private FormObsGroupResolver formObsGroupResolver;
 	
 	@Override
 	public void execute() {
@@ -333,7 +336,7 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 		return taskOutPutUpdated;
 	}
 	
-	private void createObsGroup(Observation fhirObservation) {
+	void createObsGroup(Observation fhirObservation) {
 		try {
 			if (!config.createObsGroup()) {
 				return;
@@ -350,6 +353,12 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			Concept obsConcept = newOpenmrsObs.getConcept();
 			Encounter encounter = newOpenmrsObs.getEncounter();
 			if (obsConcept == null || encounter == null) {
+				return;
+			}
+			
+			FormObsGroupResolver.Placement placement = getFormObsGroupResolver().resolve(encounter, newOpenmrsObs);
+			if (placement != null) {
+				placeAsInForm(newOpenmrsObs, encounter, placement);
 				return;
 			}
 			
@@ -375,18 +384,7 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 					}
 				}
 				
-				Obs obsGroup;
-				if (existingGroup != null) {
-					obsGroup = existingGroup;
-				} else {
-					obsGroup = new Obs();
-					obsGroup.setConcept(panelSet);
-					obsGroup.setEncounter(encounter);
-					obsGroup.setPerson(newOpenmrsObs.getPerson());
-					obsGroup.setObsDatetime(newOpenmrsObs.getObsDatetime());
-					obsGroup.setLocation(newOpenmrsObs.getLocation());
-				}
-				
+				Obs obsGroup = existingGroup != null ? existingGroup : newObsGroup(panelSet, encounter, newOpenmrsObs);
 				obsGroup.addGroupMember(newOpenmrsObs);
 				obsService.saveObs(obsGroup, "Grouping obs under panel " + panelSet.getName().getName());
 			}
@@ -394,6 +392,39 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 		catch (Exception e) {
 			log.error("Could not create obs group : " + e.toString() + getStackTrace(e));
 		}
+	}
+	
+	private void placeAsInForm(Obs obs, Encounter encounter, FormObsGroupResolver.Placement placement) {
+		if (placement.isTopLevel()) {
+			return;
+		}
+		Obs obsGroup = placement.getExistingGroup();
+		if (obsGroup == null) {
+			Concept groupConcept = conceptService.getConcept(placement.getGroupConceptId());
+			if (groupConcept == null) {
+				return;
+			}
+			obsGroup = newObsGroup(groupConcept, encounter, obs);
+		}
+		obsGroup.addGroupMember(obs);
+		obsService.saveObs(obsGroup, "Grouping obs as in form " + encounter.getForm().getUuid());
+	}
+	
+	private Obs newObsGroup(Concept groupConcept, Encounter encounter, Obs member) {
+		Obs obsGroup = new Obs();
+		obsGroup.setConcept(groupConcept);
+		obsGroup.setEncounter(encounter);
+		obsGroup.setPerson(member.getPerson());
+		obsGroup.setObsDatetime(member.getObsDatetime());
+		obsGroup.setLocation(member.getLocation());
+		return obsGroup;
+	}
+	
+	private FormObsGroupResolver getFormObsGroupResolver() {
+		if (formObsGroupResolver == null) {
+			formObsGroupResolver = new FormObsGroupResolver(conceptService);
+		}
+		return formObsGroupResolver;
 	}
 	
 	@Override
