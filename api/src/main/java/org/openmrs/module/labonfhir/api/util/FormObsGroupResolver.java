@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.logging.Log;
@@ -36,8 +38,10 @@ import org.xml.sax.InputSource;
  * Decides where a returned lab result obs belongs so that the HTML form the order came from shows
  * it. The form's own layout is the reference: a result whose value field sits inside an
  * {@code <obsgroup>} goes into one group obs of that grouping concept, a result whose value field
- * is at the top level stays at the top level. When the form has no value field for the result
- * concept, {@link #resolve(Encounter, Obs)} returns {@code null} and the caller keeps its default.
+ * is at the top level stays at the top level. A field inside an {@code <includeIf>} on the
+ * patient's gender counts only for patients of that gender. When the form has no value field for
+ * the result concept, {@link #resolve(Encounter, Obs)} returns {@code null} and the caller keeps
+ * its default.
  */
 public class FormObsGroupResolver {
 	
@@ -46,6 +50,11 @@ public class FormObsGroupResolver {
 	private static final String HTML_FORM_SERVICE = "org.openmrs.module.htmlformentry.HtmlFormEntryService";
 	
 	private static final Map<String, CachedForm> CACHE = new ConcurrentHashMap<>();
+	
+	private static final Pattern GENDER_TEST = Pattern
+	        .compile("\\(?\\s*\"?\\$!?\\{?patient(?:\\.person)?\\.gender\\}?\"?\\s*==\\s*[\"']([A-Za-z])[\"']\\s*\\)?");
+	
+	private static final String NO_GENDER = "";
 	
 	private final ConceptService conceptService;
 	
@@ -65,7 +74,8 @@ public class FormObsGroupResolver {
 			if (form == null) {
 				return null;
 			}
-			return select(form, resultObs, encounter.getAllObs(false), encounter.getObsAtTopLevel(false));
+			String gender = encounter.getPatient() == null ? null : encounter.getPatient().getGender();
+			return select(form.forGender(gender), resultObs, encounter.getAllObs(false), encounter.getObsAtTopLevel(false));
 		}
 		catch (Exception e) {
 			log.warn("Could not read the layout of form " + encounter.getForm().getUuid() + " : " + e);
@@ -122,7 +132,7 @@ public class FormObsGroupResolver {
 		DocumentBuilder builder = factory.newDocumentBuilder();
 		Document document = builder.parse(new InputSource(new StringReader(xml.replace("&nbsp;", "&#160;"))));
 		ParsedForm form = new ParsedForm();
-		walk(document.getDocumentElement(), null, -1, form, new HashMap<String, Integer>());
+		walk(document.getDocumentElement(), null, -1, form, new HashMap<String, Integer>(), null);
 		return form;
 	}
 	
@@ -218,10 +228,18 @@ public class FormObsGroupResolver {
 		return true;
 	}
 	
-	private void walk(Element element, Integer groupConceptId, int groupIndex, ParsedForm form, Map<String, Integer> refs) {
+	private void walk(Element element, Integer groupConceptId, int groupIndex, ParsedForm form, Map<String, Integer> refs,
+	        String gender) {
 		Integer currentGroup = groupConceptId;
 		int currentIndex = groupIndex;
-		if ("obsgroup".equals(element.getTagName())) {
+		String currentGender = gender;
+		if ("includeIf".equals(element.getTagName())) {
+			Matcher matcher = GENDER_TEST.matcher(element.getAttribute("velocityTest").trim());
+			if (matcher.matches()) {
+				String required = matcher.group(1).toUpperCase();
+				currentGender = gender == null || gender.equals(required) ? required : NO_GENDER;
+			}
+		} else if ("obsgroup".equals(element.getTagName())) {
 			currentGroup = resolveConcept(element.getAttribute("groupingConceptId"), refs);
 			currentIndex = form.groupCount++;
 			form.groupMembers.put(currentIndex, new HashSet<Integer>());
@@ -229,8 +247,8 @@ public class FormObsGroupResolver {
 			Integer conceptId = resolveConcept(element.getAttribute("conceptId"), refs);
 			if (conceptId != null) {
 				Integer answerConceptId = resolveConcept(element.getAttribute("answerConceptId"), refs);
-				form.elements.add(
-				    new FormObsElement(form.elements.size(), conceptId, answerConceptId, currentGroup, currentIndex));
+				form.elements.add(new FormObsElement(form.elements.size(), conceptId, answerConceptId, currentGroup,
+				        currentIndex, currentGender));
 				if (currentIndex >= 0) {
 					form.groupMembers.get(currentIndex).add(conceptId);
 				}
@@ -240,7 +258,7 @@ public class FormObsGroupResolver {
 		for (int i = 0; i < children.getLength(); i++) {
 			Node child = children.item(i);
 			if (child.getNodeType() == Node.ELEMENT_NODE) {
-				walk((Element) child, currentGroup, currentIndex, form, refs);
+				walk((Element) child, currentGroup, currentIndex, form, refs, currentGender);
 			}
 		}
 	}
@@ -337,12 +355,16 @@ public class FormObsGroupResolver {
 		
 		final int groupIndex;
 		
-		FormObsElement(int position, Integer conceptId, Integer answerConceptId, Integer groupConceptId, int groupIndex) {
+		final String gender;
+		
+		FormObsElement(int position, Integer conceptId, Integer answerConceptId, Integer groupConceptId, int groupIndex,
+		    String gender) {
 			this.position = position;
 			this.conceptId = conceptId;
 			this.answerConceptId = answerConceptId;
 			this.groupConceptId = groupConceptId;
 			this.groupIndex = groupIndex;
+			this.gender = gender;
 		}
 		
 		boolean isMaster() {
@@ -357,6 +379,22 @@ public class FormObsGroupResolver {
 		final Map<Integer, Set<Integer>> groupMembers = new HashMap<>();
 		
 		int groupCount = 0;
+		
+		/**
+		 * @return the fields the form shows a patient of this gender: a field inside an {@code <includeIf>}
+		 *         on the patient's gender is left out for other genders
+		 */
+		ParsedForm forGender(String gender) {
+			ParsedForm shown = new ParsedForm();
+			shown.groupMembers.putAll(groupMembers);
+			shown.groupCount = groupCount;
+			for (FormObsElement element : elements) {
+				if (element.gender == null || element.gender.equalsIgnoreCase(gender)) {
+					shown.elements.add(element);
+				}
+			}
+			return shown;
+		}
 		
 		List<FormObsElement> valueFields(Integer conceptId) {
 			List<FormObsElement> fields = new ArrayList<>();

@@ -203,6 +203,63 @@ public class FormObsGroupResolverTest {
 		assertThat(resolver.select(form, result, list(result), list(result)), nullValue());
 	}
 	
+	static final String GENDER_FORM = "<htmlform>" + "<includeIf velocityTest=\"($patient.person.gender=='F')\">"
+	        + "<obs conceptId=\"CIEL:1271\" id=\"bacteries\" answerConceptId=\"CIEL:163645\"/>"
+	        + "<obsgroup groupingConceptId=\"CIEL:161458\"><obs conceptId=\"CIEL:163645\"/></obsgroup>" + "</includeIf>"
+	        + "<includeIf velocityTest=\"($patient.person.gender=='M')\">"
+	        + "<obs conceptId=\"CIEL:1271\" id=\"bacteries\" answerConceptId=\"CIEL:163645\"/>"
+	        + "<obsgroup groupingConceptId=\"CIEL:163652\"><obs conceptId=\"CIEL:163645\"/></obsgroup>" + "</includeIf>"
+	        + "<includeIf velocityTest=\"$fn.globalProperty('labonfhir.openElisUrl') != ''\">"
+	        + "<obs conceptId=\"CIEL:1271\" answerConceptId=\"CIEL:790\"/>"
+	        + "<obsgroup groupingConceptId=\"CIEL:161488\"><obs conceptId=\"CIEL:790\"/></obsgroup>" + "</includeIf>"
+	        + "</htmlform>";
+	
+	@Test
+	public void select_shouldUseTheGroupOfTheFormBranchThatShowsForAMalePatient() throws Exception {
+		FormObsGroupResolver.ParsedForm genderForm = resolver.parse(GENDER_FORM);
+		Obs result = obs(163645);
+		Obs master = master(163645, null);
+		
+		FormObsGroupResolver.Placement placement = resolver.select(genderForm.forGender("M"), result, list(master, result),
+		    list(master, result));
+		
+		assertThat(placement.isTopLevel(), is(false));
+		assertThat(placement.getGroupConceptId(), equalTo(163652));
+	}
+	
+	@Test
+	public void select_shouldUseTheGroupOfTheFormBranchThatShowsForAFemalePatient() throws Exception {
+		FormObsGroupResolver.ParsedForm genderForm = resolver.parse(GENDER_FORM);
+		Obs result = obs(163645);
+		Obs master = master(163645, null);
+		
+		FormObsGroupResolver.Placement placement = resolver.select(genderForm.forGender("F"), result, list(master, result),
+		    list(master, result));
+		
+		assertThat(placement.getGroupConceptId(), equalTo(161458));
+	}
+	
+	@Test
+	public void forGender_shouldKeepFieldsWhoseIncludeIfIsNotAboutGender() throws Exception {
+		FormObsGroupResolver.ParsedForm genderForm = resolver.parse(GENDER_FORM);
+		Obs result = obs(790);
+		Obs master = master(790, null);
+		
+		FormObsGroupResolver.Placement placement = resolver.select(genderForm.forGender("M"), result, list(master, result),
+		    list(master, result));
+		
+		assertThat(placement.getGroupConceptId(), equalTo(161488));
+	}
+	
+	@Test
+	public void forGender_shouldDropGenderBranchesWhenThePatientGenderIsUnknown() throws Exception {
+		FormObsGroupResolver.ParsedForm genderForm = resolver.parse(GENDER_FORM);
+		Obs result = obs(163645);
+		
+		assertThat(genderForm.forGender(null).valueFields(163645), hasSize(0));
+		assertThat(resolver.select(genderForm.forGender(null), result, list(result), list(result)), nullValue());
+	}
+	
 	@Test
 	public void resolveConcept_shouldHandleMappingIdAndUuidReferences() {
 		Map<String, Integer> refs = new HashMap<>();
