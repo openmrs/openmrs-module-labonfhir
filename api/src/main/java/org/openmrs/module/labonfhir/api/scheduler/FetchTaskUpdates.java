@@ -5,8 +5,10 @@ import static org.apache.commons.lang3.exception.ExceptionUtils.getStackTrace;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
@@ -30,6 +32,7 @@ import org.hl7.fhir.r4.model.ServiceRequest;
 import org.hl7.fhir.r4.model.Task;
 import org.hl7.fhir.r4.model.codesystems.TaskStatus;
 import org.openmrs.Concept;
+import org.openmrs.ConceptMap;
 import org.openmrs.ConceptSet;
 import org.openmrs.Encounter;
 import org.openmrs.Obs;
@@ -310,6 +313,11 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 										Observation newObs = (Observation) entry.getResource();
 										newObs.setEncounter(encounterReference);
 										newObs.setBasedOn(basedOn);
+										Concept orderedConcept = orderedConceptForResult(newObs, ordersFor(basedOn));
+										if (orderedConcept != null) {
+											newObs.getCode().getCoding().add(0,
+											    new Coding().setCode(orderedConcept.getUuid()));
+										}
 										newObs = observationService.create(newObs);
 										createObsGroup(newObs);
 										Reference obsRef = new Reference();
@@ -334,6 +342,49 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			catch (Exception e) {}
 		}
 		return taskOutPutUpdated;
+	}
+	
+	private List<Order> ordersFor(List<Reference> basedOn) {
+		List<Order> orders = new ArrayList<>();
+		for (Reference reference : basedOn) {
+			Order order = orderService.getOrderByUuid(reference.getReferenceElement().getIdPart());
+			if (order != null) {
+				orders.add(order);
+			}
+		}
+		return orders;
+	}
+	
+	/**
+	 * The ordered concept that carries the result's LOINC code, when exactly one ordered concept does.
+	 * A LOINC code can be mapped on several concepts; the order says which of them the result is for.
+	 */
+	static Concept orderedConceptForResult(Observation result, List<Order> orders) {
+		Set<String> loincCodes = new HashSet<>();
+		for (Coding coding : result.getCode().getCoding()) {
+			if (LOINC_SYSTEM.equals(coding.getSystem()) && coding.getCode() != null) {
+				loincCodes.add(coding.getCode());
+			}
+		}
+		Set<Concept> carriers = new HashSet<>();
+		for (Order order : orders) {
+			Concept concept = order.getConcept();
+			if (concept != null && carriesLoinc(concept, loincCodes)) {
+				carriers.add(concept);
+			}
+		}
+		return carriers.size() == 1 ? carriers.iterator().next() : null;
+	}
+	
+	private static boolean carriesLoinc(Concept concept, Set<String> loincCodes) {
+		for (ConceptMap map : concept.getConceptMappings()) {
+			if (map.getConceptReferenceTerm() != null && map.getConceptReferenceTerm().getConceptSource() != null
+			        && "LOINC".equalsIgnoreCase(map.getConceptReferenceTerm().getConceptSource().getName())
+			        && loincCodes.contains(map.getConceptReferenceTerm().getCode())) {
+				return true;
+			}
+		}
+		return false;
 	}
 	
 	void createObsGroup(Observation fhirObservation) {
