@@ -5,8 +5,10 @@ import static org.apache.commons.lang3.exception.ExceptionUtils.getStackTrace;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
@@ -30,6 +32,7 @@ import org.hl7.fhir.r4.model.ServiceRequest;
 import org.hl7.fhir.r4.model.Task;
 import org.hl7.fhir.r4.model.codesystems.TaskStatus;
 import org.openmrs.Concept;
+import org.openmrs.ConceptMap;
 import org.openmrs.ConceptSet;
 import org.openmrs.Encounter;
 import org.openmrs.Obs;
@@ -48,6 +51,7 @@ import org.openmrs.module.labonfhir.FhirConfig;
 import org.openmrs.module.labonfhir.LabOnFhirConfig;
 import org.openmrs.module.labonfhir.api.model.TaskRequest;
 import org.openmrs.module.labonfhir.api.service.LabOnFhirService;
+import org.openmrs.module.labonfhir.api.util.FormObsGroupResolver;
 import org.openmrs.scheduler.tasks.AbstractTask;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -114,6 +118,8 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	
 	@Autowired
 	private FhirPractitionerService practitionerService;
+	
+	private FormObsGroupResolver formObsGroupResolver;
 	
 	@Override
 	public void execute() {
@@ -307,6 +313,11 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 										Observation newObs = (Observation) entry.getResource();
 										newObs.setEncounter(encounterReference);
 										newObs.setBasedOn(basedOn);
+										Concept orderedConcept = orderedConceptForResult(newObs, ordersFor(basedOn));
+										if (orderedConcept != null) {
+											newObs.getCode().getCoding().add(0,
+											    new Coding().setCode(orderedConcept.getUuid()));
+										}
 										newObs = observationService.create(newObs);
 										createObsGroup(newObs);
 										Reference obsRef = new Reference();
@@ -333,7 +344,50 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 		return taskOutPutUpdated;
 	}
 	
-	private void createObsGroup(Observation fhirObservation) {
+	private List<Order> ordersFor(List<Reference> basedOn) {
+		List<Order> orders = new ArrayList<>();
+		for (Reference reference : basedOn) {
+			Order order = orderService.getOrderByUuid(reference.getReferenceElement().getIdPart());
+			if (order != null) {
+				orders.add(order);
+			}
+		}
+		return orders;
+	}
+	
+	/**
+	 * The ordered concept that carries the result's LOINC code, when exactly one ordered concept does.
+	 * A LOINC code can be mapped on several concepts; the order says which of them the result is for.
+	 */
+	static Concept orderedConceptForResult(Observation result, List<Order> orders) {
+		Set<String> loincCodes = new HashSet<>();
+		for (Coding coding : result.getCode().getCoding()) {
+			if (LOINC_SYSTEM.equals(coding.getSystem()) && coding.getCode() != null) {
+				loincCodes.add(coding.getCode());
+			}
+		}
+		Set<Concept> carriers = new HashSet<>();
+		for (Order order : orders) {
+			Concept concept = order.getConcept();
+			if (concept != null && carriesLoinc(concept, loincCodes)) {
+				carriers.add(concept);
+			}
+		}
+		return carriers.size() == 1 ? carriers.iterator().next() : null;
+	}
+	
+	private static boolean carriesLoinc(Concept concept, Set<String> loincCodes) {
+		for (ConceptMap map : concept.getConceptMappings()) {
+			if (map.getConceptReferenceTerm() != null && map.getConceptReferenceTerm().getConceptSource() != null
+			        && "LOINC".equalsIgnoreCase(map.getConceptReferenceTerm().getConceptSource().getName())
+			        && loincCodes.contains(map.getConceptReferenceTerm().getCode())) {
+				return true;
+			}
+		}
+		return false;
+	}
+	
+	void createObsGroup(Observation fhirObservation) {
 		try {
 			if (!config.createObsGroup()) {
 				return;
@@ -350,6 +404,12 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			Concept obsConcept = newOpenmrsObs.getConcept();
 			Encounter encounter = newOpenmrsObs.getEncounter();
 			if (obsConcept == null || encounter == null) {
+				return;
+			}
+			
+			FormObsGroupResolver.Placement placement = getFormObsGroupResolver().resolve(encounter, newOpenmrsObs);
+			if (placement != null) {
+				placeAsInForm(newOpenmrsObs, encounter, placement);
 				return;
 			}
 			
@@ -375,18 +435,7 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 					}
 				}
 				
-				Obs obsGroup;
-				if (existingGroup != null) {
-					obsGroup = existingGroup;
-				} else {
-					obsGroup = new Obs();
-					obsGroup.setConcept(panelSet);
-					obsGroup.setEncounter(encounter);
-					obsGroup.setPerson(newOpenmrsObs.getPerson());
-					obsGroup.setObsDatetime(newOpenmrsObs.getObsDatetime());
-					obsGroup.setLocation(newOpenmrsObs.getLocation());
-				}
-				
+				Obs obsGroup = existingGroup != null ? existingGroup : newObsGroup(panelSet, encounter, newOpenmrsObs);
 				obsGroup.addGroupMember(newOpenmrsObs);
 				obsService.saveObs(obsGroup, "Grouping obs under panel " + panelSet.getName().getName());
 			}
@@ -394,6 +443,39 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 		catch (Exception e) {
 			log.error("Could not create obs group : " + e.toString() + getStackTrace(e));
 		}
+	}
+	
+	private void placeAsInForm(Obs obs, Encounter encounter, FormObsGroupResolver.Placement placement) {
+		if (placement.isTopLevel()) {
+			return;
+		}
+		Obs obsGroup = placement.getExistingGroup();
+		if (obsGroup == null) {
+			Concept groupConcept = conceptService.getConcept(placement.getGroupConceptId());
+			if (groupConcept == null) {
+				return;
+			}
+			obsGroup = newObsGroup(groupConcept, encounter, obs);
+		}
+		obsGroup.addGroupMember(obs);
+		obsService.saveObs(obsGroup, "Grouping obs as in form " + encounter.getForm().getUuid());
+	}
+	
+	private Obs newObsGroup(Concept groupConcept, Encounter encounter, Obs member) {
+		Obs obsGroup = new Obs();
+		obsGroup.setConcept(groupConcept);
+		obsGroup.setEncounter(encounter);
+		obsGroup.setPerson(member.getPerson());
+		obsGroup.setObsDatetime(member.getObsDatetime());
+		obsGroup.setLocation(member.getLocation());
+		return obsGroup;
+	}
+	
+	private FormObsGroupResolver getFormObsGroupResolver() {
+		if (formObsGroupResolver == null) {
+			formObsGroupResolver = new FormObsGroupResolver(conceptService);
+		}
+		return formObsGroupResolver;
 	}
 	
 	@Override
