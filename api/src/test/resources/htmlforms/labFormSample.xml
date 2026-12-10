@@ -1,0 +1,66 @@
+<htmlform formUuid="56cf5b28-c0b5-4d57-8dde-a43e93e269d2" formName="Analyse de Laboratoire" formVersion="1.0">
+	<!-- <obs conceptId="CIEL:790" id="commentedOut"/> -->
+	<table>
+		<tr>
+			<td>
+				<span class="titre" ch-target="#antithroma" id="id1anti"><obs conceptId="CIEL:1271" id="id1" class="master" answerConceptId="CIEL:163432" answerLabel="Anti-Thrombine III (Activite)" style="checkbox"/></span><br/>
+				<span id="antithroma" class="togglable" style="display: none;">
+				<fieldset><legend>Résultat et date</legend>
+				<obs conceptId="CIEL:163432" id="antitronbineact" showUnits="true" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/></fieldset></span>
+			</td>
+		</tr>
+		<tr>
+			<td>
+				<span class="titre" ch-target="#span4" id="id4hemo"><obs conceptId="CIEL:1271" class="master" id="hemogrammeccmh" answerConceptId="CIEL:1017" answerLabel="CCMH"/></span><br/>
+				<span id="span4" class="togglable" style="display: none;">
+				<fieldset><legend>Résultat et date</legend><obsgroup groupingConceptId="CIEL:163700"><obs conceptId="CIEL:1017" showUnits="true" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/></obsgroup></fieldset></span>
+			</td>
+		</tr>
+		<tr><td><span class="titre" ch-target="#span61"><obs conceptId="CIEL:1271" class="master" id="chscreat" answerConceptId="CIEL:790" answerLabel="Créatinine"/></span><br/>
+		<span id="span61" class="togglable" style="display: none;">
+				<fieldset><legend>Résultat et date</legend><obsgroup groupingConceptId="CIEL:161488"><obs conceptId="CIEL:790" showUnits="true" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/></obsgroup></fieldset></span>
+			</td>
+		</tr>
+		<tr>
+			<td>
+				<span class="titre" ch-target="#span261"><obs conceptId="CIEL:1271" class="master" id="idtestrapide1" answerConceptId="CIEL:1040" answerLabel="VIH test rapide"/></span><br/>
+				<span id="span261" class="togglable" style="display: none;">
+				<fieldset><legend>Résultat et date</legend><obs conceptId="CIEL:1040" answerConceptIds="CIEL:664,CIEL:703,CIEL:1304" answerLabels="Négatif,Positif,ECHANTILLON DE PAUVRE QUALITÉ" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/>
+				</fieldset></span>
+			</td>
+		</tr>
+		<tr>
+			<td>
+				<obsgroup groupingConceptId="deae71f5-3b96-4021-bb1b-fd8e142de506">
+					<span class="titre" ch-target="#barr1"><obs conceptId="CIEL:1271" class="master" id="barra" answerConceptId="CIEL:163677" answerLabel="Recherche de BARR par Fluorochrome Specimen 1"/></span><br/>
+					<span id="barr1" class="togglable" style="display: none;">
+					<fieldset><legend>Résultat et date</legend><obs conceptId="CIEL:163677" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/>
+					</fieldset></span>
+				</obsgroup>
+			</td>
+		</tr>
+		<tr>
+			<td>
+				<obsgroup groupingConceptId="be98209e-a66c-448b-8ad1-69577bdc8b20">
+					<span class="titre" ch-target="#barr2"><obs conceptId="CIEL:1271" class="master" id="barrb" answerConceptId="CIEL:163677" answerLabel="Recherche de BARR par Fluorochrome Specimen 2"/></span><br/>
+					<span id="barr2" class="togglable" style="display: none;">
+					<fieldset><legend>Résultat et date</legend><obs conceptId="CIEL:163677" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/>
+					</fieldset></span>
+				</obsgroup>
+			</td>
+		</tr>
+	</table>
+	<div class="item">
+		<table>
+			<tr><td><obs conceptId="CIEL:1271" id="cdvpanel" answerConceptId="CIEL:163628" answerLabel="P : CDV"/></td></tr>
+			<tr>
+				<td>
+					<span class="titre" ch-target="#determinevih"><obsgroup groupingConceptId="c09e78cd-9447-4013-95a7-a8b3f4300b87"><obs conceptId="CIEL:1271" class="master" id="cdvdeterminevih" answerConceptId="1040" answerLabel="Determine VIH"/></obsgroup></span><br/>
+					<span id="determinevih" class="togglable" style="display: none;">
+					<fieldset><legend>Résultat et date</legend><obsgroup groupingConceptId="CIEL:163628"><obs conceptId="CIEL:1040" id="firsttestvih" answerConceptIds="CIEL:703,CIEL:664" answerLabels="Positif,Négatif" showDate="true" dateLabel="&lt;br/&gt;Date&lt;br/&gt;"/></obsgroup>
+					</fieldset></span>
+				</td>
+			</tr>
+		</table>
+	</div>
+</htmlform>
