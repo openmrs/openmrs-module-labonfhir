@@ -15,6 +15,7 @@ import java.util.Set;
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.gclient.TokenClientParam;
 import ca.uhn.fhir.rest.param.DateRangeParam;
+import ca.uhn.fhir.rest.server.exceptions.ResourceGoneException;
 import ca.uhn.fhir.rest.server.exceptions.ResourceNotFoundException;
 import lombok.AccessLevel;
 import lombok.Setter;
@@ -24,6 +25,7 @@ import org.hibernate.SessionFactory;
 import org.hl7.fhir.instance.model.api.IBaseBundle;
 import org.hl7.fhir.instance.model.api.IIdType;
 import org.hl7.fhir.r4.model.Bundle;
+import org.hl7.fhir.r4.model.CodeableConcept;
 import org.hl7.fhir.r4.model.Coding;
 import org.hl7.fhir.r4.model.DiagnosticReport;
 import org.hl7.fhir.r4.model.Observation;
@@ -32,13 +34,16 @@ import org.hl7.fhir.r4.model.ResourceType;
 import org.hl7.fhir.r4.model.ServiceRequest;
 import org.hl7.fhir.r4.model.Task;
 import org.hl7.fhir.r4.model.codesystems.TaskStatus;
+import org.openmrs.Concept;
 import org.openmrs.Order;
 import org.openmrs.Order.FulfillerStatus;
 import org.openmrs.api.OrderService;
 import org.openmrs.module.fhir2.FhirConstants;
+import org.openmrs.module.fhir2.api.FhirDiagnosticReportService;
 import org.openmrs.module.fhir2.api.FhirPractitionerService;
 import org.openmrs.module.fhir2.api.FhirTaskService;
 import org.openmrs.module.fhir2.api.dao.FhirObservationDao;
+import org.openmrs.module.fhir2.api.translators.ConceptTranslator;
 import org.openmrs.module.fhir2.api.translators.ObservationReferenceTranslator;
 import org.openmrs.module.labonfhir.FhirConfig;
 import org.openmrs.module.labonfhir.LabOnFhirConfig;
@@ -96,6 +101,12 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	
 	@Autowired
 	ObservationReferenceTranslator observationReferenceTranslator;
+	
+	@Autowired
+	ConceptTranslator conceptTranslator;
+	
+	@Autowired
+	FhirDiagnosticReportService diagnosticReportService;
 	
 	@Autowired
 	@Qualifier("sessionFactory")
@@ -321,13 +332,17 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	
 	/**
 	 * Imports each DiagnosticReport the LIS Task names that carries a LOINC coding, in any position,
-	 * the OpenMRS Task does not already record, each on its own: one that fails is logged and leaves
-	 * nothing behind, and the others still import. A code imported earlier in the same list is not
-	 * imported again. Each report left out is logged with the reason.
+	 * and whose concept the OpenMRS Task does not already record, each on its own: one that fails is
+	 * logged and leaves nothing behind, and the others still import. A report of a concept the Task
+	 * records is compared with the OpenMRS report recorded for it, and its results are replaced when
+	 * the LIS changed them. A concept imported or compared earlier in the same list is left alone. Each
+	 * report left out is logged with the reason. Reports are matched by OpenMRS concept, not by LOINC
+	 * code: fhir2 reads a concept back with one code per system, which need not be the one the LIS
+	 * sent.
 	 */
 	ImportOutcome updateOutput(String openmrsTaskUuid, List<Task.TaskOutputComponent> output, Task openmrsTask) {
-		Set<String> importedLoincCodes = loincCodesOf(openmrsTask);
 		Map<String, String> recordedReports = recordedReportsOf(openmrsTask);
+		Set<String> handledConcepts = new HashSet<>(recordedReports.keySet());
 		ImportOutcome outcome = new ImportOutcome();
 		for (Task.TaskOutputComponent outputRef : output) {
 			String openelisDiagnosticReportUuid = ((Reference) outputRef.getValue()).getReferenceElement().getIdPart();
@@ -341,10 +356,15 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 					        + " has no LOINC coding, so it is not imported");
 					continue;
 				}
-				String recordedReport = recordedReports.remove(loincCode);
+				String concept = conceptKeyOf(diagnosticReport.getCode(), loincCode);
+				String recordedReport = recordedReports.remove(concept);
 				if (recordedReport != null) {
 					List<Observation> results = observationsOf(diagnosticReportBundle);
-					if (labOnFhirService.holdsResults(recordedReport, results)) {
+					if (!stillHeld(recordedReport)) {
+						log.warn("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
+						        + " was imported as DiagnosticReport/" + recordedReport
+						        + ", which OpenMRS no longer holds (voided or deleted), so a change to it is not applied");
+					} else if (labOnFhirService.holdsResults(recordedReport, results)) {
 						log.debug("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
 						        + " has LOINC " + loincCode + ", already imported with these results");
 					} else {
@@ -356,15 +376,16 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 					}
 					continue;
 				}
-				if (importedLoincCodes.contains(loincCode)) {
+				if (handledConcepts.contains(concept)) {
 					log.warn("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
-					        + " has LOINC " + loincCode + ", which this Task already imported, so it is not imported again");
+					        + " has LOINC " + loincCode + ", whose concept this Task already imported, so it is not "
+					        + "imported again");
 					continue;
 				}
 				DiagnosticReport imported = labOnFhirService.importDiagnosticReport(openmrsTaskUuid, openmrsTask,
 				    diagnosticReport, observationsOf(diagnosticReportBundle));
 				openmrsTask.addOutput(LabOnFhirServiceImpl.outputFor(imported));
-				importedLoincCodes.add(loincCode);
+				handledConcepts.add(concept);
 				outcome.imported = true;
 			}
 			catch (Exception e) {
@@ -375,6 +396,28 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			}
 		}
 		return outcome;
+	}
+	
+	/**
+	 * Whether OpenMRS still holds the DiagnosticReport a Task records. One voided or deleted in OpenMRS
+	 * is left alone rather than failing every poll.
+	 */
+	boolean stillHeld(String openmrsReportUuid) {
+		try {
+			return diagnosticReportService.get(openmrsReportUuid) != null;
+		}
+		catch (ResourceNotFoundException | ResourceGoneException e) {
+			return false;
+		}
+	}
+	
+	/**
+	 * The key a report or Task output is matched by: the uuid of the OpenMRS concept its code stands
+	 * for, or its LOINC code when it stands for none.
+	 */
+	String conceptKeyOf(CodeableConcept code, String loincCode) {
+		Concept concept = conceptTranslator.toOpenmrsType(code);
+		return concept != null ? concept.getUuid() : LOINC_SYSTEM + "|" + loincCode;
 	}
 	
 	/** The time the poll runs at. */
@@ -410,26 +453,25 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	}
 	
 	/**
-	 * The OpenMRS DiagnosticReport the Task records for each LOINC code it imported, so a report the
-	 * LIS changed after the import is compared with it once per poll.
+	 * The OpenMRS DiagnosticReport the Task records for each concept it imported, keyed like
+	 * {@link #conceptKeyOf}, so a report the LIS changed after the import is compared with it once per
+	 * poll.
 	 */
-	private static Map<String, String> recordedReportsOf(Task openmrsTask) {
+	private Map<String, String> recordedReportsOf(Task openmrsTask) {
 		Map<String, String> reports = new HashMap<>();
 		openmrsTask.getOutput().forEach(out -> {
 			if (out.getValue() instanceof Reference && ((Reference) out.getValue()).hasReference()) {
 				String report = ((Reference) out.getValue()).getReferenceElement().getIdPart();
-				out.getType().getCoding().stream().filter(coding -> LOINC_SYSTEM.equals(coding.getSystem()))
-				        .forEach(coding -> reports.putIfAbsent(coding.getCode(), report));
+				Concept concept = conceptTranslator.toOpenmrsType(out.getType());
+				if (concept != null) {
+					reports.putIfAbsent(concept.getUuid(), report);
+				} else {
+					out.getType().getCoding().stream().filter(coding -> LOINC_SYSTEM.equals(coding.getSystem()))
+					        .forEach(coding -> reports.putIfAbsent(LOINC_SYSTEM + "|" + coding.getCode(), report));
+				}
 			}
 		});
 		return reports;
-	}
-	
-	private static Set<String> loincCodesOf(Task openmrsTask) {
-		Set<String> codes = new HashSet<>();
-		openmrsTask.getOutput().forEach(out -> out.getType().getCoding().stream()
-		        .filter(coding -> LOINC_SYSTEM.equals(coding.getSystem())).forEach(coding -> codes.add(coding.getCode())));
-		return codes;
 	}
 	
 	/** What the import of one Task's reports did. */

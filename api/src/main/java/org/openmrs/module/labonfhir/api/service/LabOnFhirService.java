@@ -80,8 +80,9 @@ public interface LabOnFhirService extends OpenmrsService {
 	
 	/**
 	 * Whether the OpenMRS DiagnosticReport imported earlier still holds the results the LIS returns
-	 * now: every LIS result has an OpenMRS result of the report that shares a coding of its code and
-	 * has the same value. A number is compared by its value only, a coded value by a shared coding.
+	 * now: as many results, and every LIS result has an OpenMRS result of the report for the same
+	 * concept with the same value. Codes are compared by the OpenMRS concept they map to, a number by
+	 * its value only, a coded value by its concept.
 	 *
 	 * @param openmrsReportUuid the OpenMRS DiagnosticReport the Task records for the report's code
 	 * @param observations the report's results, as the LIS returns them now

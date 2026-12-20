@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import ca.uhn.fhir.rest.server.exceptions.ResourceGoneException;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.CodeableConcept;
 import org.hl7.fhir.r4.model.DiagnosticReport;
@@ -33,7 +34,9 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.openmrs.Order;
 import org.openmrs.api.APIException;
 import org.openmrs.api.OrderService;
+import org.openmrs.module.fhir2.api.FhirDiagnosticReportService;
 import org.openmrs.module.fhir2.api.FhirTaskService;
+import org.openmrs.module.labonfhir.api.LabConcepts;
 import org.openmrs.module.labonfhir.api.service.LabOnFhirService;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -60,6 +63,9 @@ public class FetchTaskUpdatesImportTest {
 	@Mock
 	private OrderService orderService;
 	
+	@Mock
+	private FhirDiagnosticReportService diagnosticReportService;
+	
 	private final Map<String, Bundle> lisReports = new HashMap<>();
 	
 	private FetchTaskUpdates poll;
@@ -81,6 +87,8 @@ public class FetchTaskUpdatesImportTest {
 		poll.setLabOnFhirService(labOnFhirService);
 		poll.setTaskService(taskService);
 		poll.orderService = orderService;
+		poll.conceptTranslator = new LabConcepts();
+		poll.diagnosticReportService = diagnosticReportService;
 	}
 	
 	@Test
@@ -118,7 +126,7 @@ public class FetchTaskUpdatesImportTest {
 	public void aReportAlreadyRecordedOnTheTaskIsNotImportedAgain() {
 		lisReport("dr-hb", HAEMOGLOBIN);
 		Task openmrsTask = openmrsTask();
-		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		recordOn(openmrsTask, loinc(HAEMOGLOBIN), "mrs-hb");
 		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(true);
 		
 		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
@@ -133,7 +141,7 @@ public class FetchTaskUpdatesImportTest {
 	public void aRecordedReportWhoseResultsTheLisCorrectedIsReplaced() {
 		lisReport("dr-hb", HAEMOGLOBIN);
 		Task openmrsTask = openmrsTask();
-		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		recordOn(openmrsTask, loinc(HAEMOGLOBIN), "mrs-hb");
 		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(false);
 		
 		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
@@ -149,7 +157,7 @@ public class FetchTaskUpdatesImportTest {
 	public void aReplacementThatFailsIsReadAgainByTheNextPoll() {
 		lisReport("dr-hb", HAEMOGLOBIN);
 		Task openmrsTask = openmrsTask();
-		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		recordOn(openmrsTask, loinc(HAEMOGLOBIN), "mrs-hb");
 		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(false);
 		when(labOnFhirService.replaceResults(eq("mrs-hb"), any(), any(), anyList()))
 		        .thenThrow(new APIException("translation failed"));
@@ -171,6 +179,56 @@ public class FetchTaskUpdatesImportTest {
 		
 		verify(labOnFhirService, never()).holdsResults(any(), anyList());
 		verify(labOnFhirService, never()).replaceResults(any(), any(), any(), anyList());
+	}
+	
+	@Test
+	public void aReportOpenmrsReadsBackUnderAnotherLoincCodeIsComparedAndNotImportedAgain() {
+		lisReport("dr-trop", "42757-5");
+		Task openmrsTask = openmrsTask();
+		CodeableConcept readBack = new CodeableConcept();
+		readBack.addCoding().setCode(LabConcepts.TROPONIN);
+		readBack.addCoding().setSystem("http://loinc.org").setCode("10839-9");
+		recordOn(openmrsTask, readBack, "mrs-trop");
+		when(labOnFhirService.holdsResults(eq("mrs-trop"), anyList())).thenReturn(true);
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-trop"), openmrsTask);
+		
+		assertFalse(outcome.imported);
+		assertFalse(outcome.failed);
+		verify(labOnFhirService).holdsResults(eq("mrs-trop"), anyList());
+		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
+		verify(labOnFhirService, never()).replaceResults(any(), any(), any(), anyList());
+	}
+	
+	@Test
+	public void twoOutputsNamingARecordedConceptAreComparedOnce() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		lisReport("dr-hb-again", HAEMOGLOBIN);
+		Task openmrsTask = openmrsTask();
+		recordOn(openmrsTask, loinc(HAEMOGLOBIN), "mrs-hb");
+		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(false);
+		
+		poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb", "dr-hb-again"), openmrsTask);
+		
+		verify(labOnFhirService, times(1)).holdsResults(any(), anyList());
+		verify(labOnFhirService, times(1)).replaceResults(any(), any(), any(), anyList());
+		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
+	}
+	
+	@Test
+	public void aRecordedReportOpenmrsNoLongerHoldsIsLeftAloneWithoutFailingThePoll() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		Task openmrsTask = openmrsTask();
+		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		when(diagnosticReportService.get("mrs-hb")).thenThrow(new ResourceGoneException("voided"));
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
+		
+		assertFalse(outcome.imported);
+		assertFalse(outcome.failed);
+		verify(labOnFhirService, never()).holdsResults(any(), anyList());
+		verify(labOnFhirService, never()).replaceResults(any(), any(), any(), anyList());
+		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
 	}
 	
 	@Test
@@ -292,6 +350,12 @@ public class FetchTaskUpdatesImportTest {
 		bundle.addEntry().setResource(report);
 		lisReports.put(id, bundle);
 		return bundle;
+	}
+	
+	/** Records an imported report on the OpenMRS Task, as a report OpenMRS still holds. */
+	private void recordOn(Task openmrsTask, CodeableConcept type, String openmrsReportUuid) {
+		openmrsTask.addOutput().setType(type).setValue(new Reference(openmrsReportUuid));
+		when(diagnosticReportService.get(openmrsReportUuid)).thenReturn(new DiagnosticReport());
 	}
 	
 	private static DiagnosticReport imported(String id, String loincCode) {

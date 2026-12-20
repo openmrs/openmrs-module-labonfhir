@@ -14,11 +14,13 @@ import org.hl7.fhir.r4.model.Reference;
 import org.hl7.fhir.r4.model.ResourceType;
 import org.hl7.fhir.r4.model.Task;
 import org.hl7.fhir.r4.model.Type;
+import org.openmrs.Concept;
 import org.openmrs.api.APIException;
 import org.openmrs.module.fhir2.FhirConstants;
 import org.openmrs.module.fhir2.api.FhirDiagnosticReportService;
 import org.openmrs.module.fhir2.api.FhirObservationService;
 import org.openmrs.module.fhir2.api.FhirTaskService;
+import org.openmrs.module.fhir2.api.translators.ConceptTranslator;
 import org.openmrs.module.labonfhir.api.dao.LabOnFhirDao;
 import org.openmrs.module.labonfhir.api.model.FailedTask;
 import org.openmrs.module.labonfhir.api.model.TaskRequest;
@@ -40,6 +42,9 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 	
 	@Autowired
 	FhirTaskService taskService;
+	
+	@Autowired
+	ConceptTranslator conceptTranslator;
 	
 	/**
 	 * Injected in moduleApplicationContext.xml
@@ -117,8 +122,11 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 		for (Reference result : diagnosticReportService.get(openmrsReportUuid).getResult()) {
 			held.add(observationService.get(result.getReferenceElement().getIdPart()));
 		}
+		if (held.size() != observations.size()) {
+			return false;
+		}
 		for (Observation observation : observations) {
-			if (held.stream().noneMatch(openmrsResult -> sharesCoding(observation.getCode(), openmrsResult.getCode())
+			if (held.stream().noneMatch(openmrsResult -> sameConcept(observation.getCode(), openmrsResult.getCode())
 			        && sameValue(observation.getValue(), openmrsResult.getValue()))) {
 				return false;
 			}
@@ -151,6 +159,20 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 	}
 	
 	/**
+	 * Whether two codes stand for the same OpenMRS concept. fhir2 reads a concept back with one code
+	 * per system, which need not be the code the LIS sent, so codes are compared through the concept
+	 * they map to, and by a shared coding only when either maps to none.
+	 */
+	boolean sameConcept(CodeableConcept one, CodeableConcept other) {
+		Concept concept = conceptTranslator.toOpenmrsType(one);
+		Concept otherConcept = conceptTranslator.toOpenmrsType(other);
+		if (concept != null && otherConcept != null) {
+			return concept.getUuid().equals(otherConcept.getUuid());
+		}
+		return sharesCoding(one, other);
+	}
+	
+	/**
 	 * Whether two concepts share a coding: the same system and code.
 	 */
 	static boolean sharesCoding(CodeableConcept one, CodeableConcept other) {
@@ -166,10 +188,10 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 	}
 	
 	/**
-	 * Whether two result values are the same result: a number by its value whatever its unit spelling,
-	 * a coded value by a shared coding, a text, date or flag by its value.
+	 * Whether two result values are the same result: a number by its value whatever its unit spelling
+	 * or scale, a coded value by its concept, a text, date or flag by its value.
 	 */
-	static boolean sameValue(Type one, Type other) {
+	boolean sameValue(Type one, Type other) {
 		if (one == null || other == null) {
 			return one == other;
 		}
@@ -179,7 +201,7 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 			return value == null ? otherValue == null : otherValue != null && value.compareTo(otherValue) == 0;
 		}
 		if (one instanceof CodeableConcept && other instanceof CodeableConcept) {
-			return sharesCoding((CodeableConcept) one, (CodeableConcept) other);
+			return sameConcept((CodeableConcept) one, (CodeableConcept) other);
 		}
 		if (one.isPrimitive() && other.isPrimitive()) {
 			return Objects.equals(one.primitiveValue(), other.primitiveValue());
