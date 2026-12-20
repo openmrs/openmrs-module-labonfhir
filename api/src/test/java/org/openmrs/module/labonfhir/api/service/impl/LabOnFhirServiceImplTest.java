@@ -1,6 +1,7 @@
 package org.openmrs.module.labonfhir.api.service.impl;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -10,13 +11,16 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
 import java.util.Collections;
 
 import org.hl7.fhir.r4.model.CodeableConcept;
 import org.hl7.fhir.r4.model.DiagnosticReport;
 import org.hl7.fhir.r4.model.Observation;
+import org.hl7.fhir.r4.model.Quantity;
 import org.hl7.fhir.r4.model.Reference;
 import org.hl7.fhir.r4.model.Task;
+import org.hl7.fhir.r4.model.Type;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -105,6 +109,118 @@ public class LabOnFhirServiceImplTest {
 		
 		verify(taskService, never()).update(any(), any());
 		assertTrue(openmrsTask.getOutput().isEmpty());
+	}
+	
+	@Test
+	public void holdsResultsWhenEachLisResultHasAnOpenmrsResultWithTheSameCodeAndValue() {
+		openmrsReportWith(openmrsResult("mrs-obs", quantity(128.0, "g/l")));
+		
+		assertTrue(service.holdsResults("mrs-report", Collections.singletonList(lisResult(quantity(128, "g/L")))));
+	}
+	
+	@Test
+	public void aCorrectedValueIsNotHeld() {
+		openmrsReportWith(openmrsResult("mrs-obs", quantity(128, "g/l")));
+		
+		assertFalse(service.holdsResults("mrs-report", Collections.singletonList(lisResult(quantity(131, "g/l")))));
+	}
+	
+	@Test
+	public void aCodedResultIsHeldWhenItSharesACodingAndNotOtherwise() {
+		openmrsReportWith(openmrsResult("mrs-obs", coded("LA11882-0", "1301AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")));
+		
+		assertTrue(service.holdsResults("mrs-report", Collections.singletonList(lisResult(coded("LA11882-0", null)))));
+		assertFalse(service.holdsResults("mrs-report", Collections.singletonList(lisResult(coded("LA11883-8", null)))));
+	}
+	
+	@Test
+	public void aLisResultOpenmrsDoesNotHoldIsNotHeld() {
+		openmrsReportWith(openmrsResult("mrs-obs", quantity(128, "g/l")));
+		Observation hematocrit = lisResult(quantity(0.4, null));
+		hematocrit.setCode(loinc("4544-3"));
+		
+		assertFalse(service.holdsResults("mrs-report", Arrays.asList(lisResult(quantity(128, "g/l")), hematocrit)));
+	}
+	
+	@Test
+	public void replacingResultsVoidsTheOldOnesAndPointsTheReportAtTheNewOnes() {
+		openmrsReportWith(openmrsResult("mrs-obs", quantity(128, "g/l")));
+		when(observationService.create(any())).thenReturn(withId(new Observation(), "mrs-obs-2"));
+		when(diagnosticReportService.update(eq("mrs-report"), any())).thenAnswer(call -> call.getArgument(1));
+		DiagnosticReport corrected = lisReport();
+		corrected.setStatus(DiagnosticReport.DiagnosticReportStatus.FINAL);
+		
+		service.replaceResults("mrs-report", openmrsTask(), corrected,
+		    Collections.singletonList(lisResult(quantity(131, "g/l"))));
+		
+		verify(observationService).create(argThat(created -> "Encounter/enc-1".equals(created.getEncounter().getReference())
+		        && ("ServiceRequest/" + OPENMRS_ORDER_UUID).equals(created.getBasedOnFirstRep().getReference())));
+		verify(observationService).delete("mrs-obs");
+		verify(diagnosticReportService).update(eq("mrs-report"),
+		    argThat(report -> report.getResult().size() == 1
+		            && "Observation/mrs-obs-2".equals(report.getResultFirstRep().getReference())
+		            && report.getStatus() == DiagnosticReport.DiagnosticReportStatus.FINAL));
+		verify(taskService, never()).update(any(), any());
+	}
+	
+	@Test
+	public void aReplacementWhoseNewResultCannotBeSavedKeepsTheOldResults() {
+		openmrsReportWith(openmrsResult("mrs-obs", quantity(128, "g/l")));
+		when(observationService.create(any())).thenThrow(new APIException("could not save"));
+		
+		assertThrows(APIException.class, () -> service.replaceResults("mrs-report", openmrsTask(), lisReport(),
+		    Collections.singletonList(lisResult(quantity(131, "g/l")))));
+		
+		verify(observationService, never()).delete(any());
+		verify(diagnosticReportService, never()).update(any(), any());
+	}
+	
+	private void openmrsReportWith(Observation... results) {
+		DiagnosticReport report = withId(new DiagnosticReport(), "mrs-report");
+		report.addBasedOn(new Reference("ServiceRequest/" + OPENMRS_ORDER_UUID));
+		for (Observation result : results) {
+			report.addResult(new Reference("Observation/" + result.getIdElement().getIdPart()));
+			when(observationService.get(result.getIdElement().getIdPart())).thenReturn(result);
+		}
+		when(diagnosticReportService.get("mrs-report")).thenReturn(report);
+	}
+	
+	private static Observation openmrsResult(String uuid, Type value) {
+		Observation result = withId(new Observation(), uuid);
+		CodeableConcept code = loinc("718-7");
+		code.addCoding().setCode("21AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+		result.setCode(code);
+		result.setValue(value);
+		return result;
+	}
+	
+	private static Observation lisResult(Type value) {
+		Observation result = new Observation();
+		result.setCode(loinc("718-7"));
+		result.setValue(value);
+		return result;
+	}
+	
+	private static Quantity quantity(double value, String unit) {
+		Quantity quantity = new Quantity();
+		quantity.setValue(value);
+		quantity.setUnit(unit);
+		return quantity;
+	}
+	
+	private static CodeableConcept coded(String loincAnswer, String conceptUuid) {
+		CodeableConcept answer = new CodeableConcept();
+		answer.addCoding().setSystem("http://loinc.org").setCode(loincAnswer);
+		if (conceptUuid != null) {
+			answer.addCoding().setCode(conceptUuid);
+		}
+		return answer;
+	}
+	
+	private static CodeableConcept loinc(String code) {
+		CodeableConcept concept = new CodeableConcept();
+		concept.addCoding().setSystem("http://loinc.org").setCode(code);
+		return concept;
 	}
 	
 	private static DiagnosticReport lisReport() {

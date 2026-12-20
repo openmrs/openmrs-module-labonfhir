@@ -1,13 +1,19 @@
 package org.openmrs.module.labonfhir.api.service.impl;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
+import org.hl7.fhir.r4.model.CodeableConcept;
+import org.hl7.fhir.r4.model.Coding;
 import org.hl7.fhir.r4.model.DiagnosticReport;
 import org.hl7.fhir.r4.model.Observation;
+import org.hl7.fhir.r4.model.Quantity;
 import org.hl7.fhir.r4.model.Reference;
 import org.hl7.fhir.r4.model.ResourceType;
 import org.hl7.fhir.r4.model.Task;
+import org.hl7.fhir.r4.model.Type;
 import org.openmrs.api.APIException;
 import org.openmrs.module.fhir2.FhirConstants;
 import org.openmrs.module.fhir2.api.FhirDiagnosticReportService;
@@ -103,6 +109,82 @@ public class LabOnFhirServiceImpl implements LabOnFhirService {
 		answered.addOutput(outputFor(imported));
 		taskService.update(openmrsTaskUuid, answered);
 		return imported;
+	}
+	
+	@Override
+	public boolean holdsResults(String openmrsReportUuid, List<Observation> observations) throws APIException {
+		List<Observation> held = new ArrayList<>();
+		for (Reference result : diagnosticReportService.get(openmrsReportUuid).getResult()) {
+			held.add(observationService.get(result.getReferenceElement().getIdPart()));
+		}
+		for (Observation observation : observations) {
+			if (held.stream().noneMatch(openmrsResult -> sharesCoding(observation.getCode(), openmrsResult.getCode())
+			        && sameValue(observation.getValue(), openmrsResult.getValue()))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	
+	@Override
+	public DiagnosticReport replaceResults(String openmrsReportUuid, Task openmrsTask, DiagnosticReport diagnosticReport,
+	        List<Observation> observations) throws APIException {
+		DiagnosticReport openmrsReport = diagnosticReportService.get(openmrsReportUuid);
+		List<Reference> results = new ArrayList<>();
+		for (Observation observation : observations) {
+			observation.setEncounter(openmrsTask.getEncounter());
+			observation.setBasedOn(openmrsTask.getBasedOn());
+			Observation created = observationService.create(observation);
+			results.add(new Reference().setReference(ResourceType.Observation + "/" + created.getIdElement().getIdPart()));
+		}
+		for (Reference replaced : openmrsReport.getResult()) {
+			observationService.delete(replaced.getReferenceElement().getIdPart());
+		}
+		openmrsReport.setResult(results);
+		if (diagnosticReport.hasStatus()) {
+			openmrsReport.setStatus(diagnosticReport.getStatus());
+		}
+		if (diagnosticReport.hasIssued()) {
+			openmrsReport.setIssued(diagnosticReport.getIssued());
+		}
+		return diagnosticReportService.update(openmrsReportUuid, openmrsReport);
+	}
+	
+	/**
+	 * Whether two concepts share a coding: the same system and code.
+	 */
+	static boolean sharesCoding(CodeableConcept one, CodeableConcept other) {
+		for (Coding coding : one.getCoding()) {
+			for (Coding otherCoding : other.getCoding()) {
+				if (coding.hasCode() && Objects.equals(coding.getSystem(), otherCoding.getSystem())
+				        && coding.getCode().equals(otherCoding.getCode())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+	
+	/**
+	 * Whether two result values are the same result: a number by its value whatever its unit spelling,
+	 * a coded value by a shared coding, a text, date or flag by its value.
+	 */
+	static boolean sameValue(Type one, Type other) {
+		if (one == null || other == null) {
+			return one == other;
+		}
+		if (one instanceof Quantity && other instanceof Quantity) {
+			BigDecimal value = ((Quantity) one).getValue();
+			BigDecimal otherValue = ((Quantity) other).getValue();
+			return value == null ? otherValue == null : otherValue != null && value.compareTo(otherValue) == 0;
+		}
+		if (one instanceof CodeableConcept && other instanceof CodeableConcept) {
+			return sharesCoding((CodeableConcept) one, (CodeableConcept) other);
+		}
+		if (one.isPrimitive() && other.isPrimitive()) {
+			return Objects.equals(one.primitiveValue(), other.primitiveValue());
+		}
+		return one.equalsDeep(other);
 	}
 	
 	/**

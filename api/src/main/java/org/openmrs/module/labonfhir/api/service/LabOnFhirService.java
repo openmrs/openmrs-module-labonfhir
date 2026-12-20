@@ -78,4 +78,35 @@ public interface LabOnFhirService extends OpenmrsService {
 	DiagnosticReport importDiagnosticReport(String openmrsTaskUuid, Task openmrsTask, DiagnosticReport diagnosticReport,
 	        List<Observation> observations) throws APIException;
 	
+	/**
+	 * Whether the OpenMRS DiagnosticReport imported earlier still holds the results the LIS returns
+	 * now: every LIS result has an OpenMRS result of the report that shares a coding of its code and
+	 * has the same value. A number is compared by its value only, a coded value by a shared coding.
+	 *
+	 * @param openmrsReportUuid the OpenMRS DiagnosticReport the Task records for the report's code
+	 * @param observations the report's results, as the LIS returns them now
+	 * @return true when nothing has to change in OpenMRS
+	 * @throws APIException
+	 */
+	@Transactional(readOnly = true)
+	boolean holdsResults(String openmrsReportUuid, List<Observation> observations) throws APIException;
+	
+	/**
+	 * Replaces the results of a DiagnosticReport imported earlier with the ones the LIS returns now,
+	 * after the LIS corrected them, in one transaction: the new results are saved first, then the old
+	 * ones are voided and the report names the new ones. If any part fails nothing changes. The Task
+	 * already records the report and is not changed.
+	 *
+	 * @param openmrsReportUuid the OpenMRS DiagnosticReport the Task records for the report's code
+	 * @param openmrsTask the OpenMRS Task the report answers, for the encounter and order of the
+	 *            results
+	 * @param diagnosticReport the LIS report
+	 * @param observations the report's results, as the LIS returns them now
+	 * @return the OpenMRS DiagnosticReport with its new results
+	 * @throws APIException
+	 */
+	@Transactional
+	DiagnosticReport replaceResults(String openmrsReportUuid, Task openmrsTask, DiagnosticReport diagnosticReport,
+	        List<Observation> observations) throws APIException;
+	
 }

@@ -5,9 +5,11 @@ import static org.apache.commons.lang3.exception.ExceptionUtils.getStackTrace;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import ca.uhn.fhir.context.FhirContext;
@@ -325,6 +327,7 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	 */
 	ImportOutcome updateOutput(String openmrsTaskUuid, List<Task.TaskOutputComponent> output, Task openmrsTask) {
 		Set<String> importedLoincCodes = loincCodesOf(openmrsTask);
+		Map<String, String> recordedReports = recordedReportsOf(openmrsTask);
 		ImportOutcome outcome = new ImportOutcome();
 		for (Task.TaskOutputComponent outputRef : output) {
 			String openelisDiagnosticReportUuid = ((Reference) outputRef.getValue()).getReferenceElement().getIdPart();
@@ -336,6 +339,21 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 				if (loincCode == null) {
 					log.warn("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
 					        + " has no LOINC coding, so it is not imported");
+					continue;
+				}
+				String recordedReport = recordedReports.remove(loincCode);
+				if (recordedReport != null) {
+					List<Observation> results = observationsOf(diagnosticReportBundle);
+					if (labOnFhirService.holdsResults(recordedReport, results)) {
+						log.debug("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
+						        + " has LOINC " + loincCode + ", already imported with these results");
+					} else {
+						labOnFhirService.replaceResults(recordedReport, openmrsTask, diagnosticReport, results);
+						outcome.imported = true;
+						log.info("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
+						        + " has results the LIS changed after the import, so they replaced the results of "
+						        + "DiagnosticReport/" + recordedReport);
+					}
 					continue;
 				}
 				if (importedLoincCodes.contains(loincCode)) {
@@ -389,6 +407,22 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			}
 		}
 		return null;
+	}
+	
+	/**
+	 * The OpenMRS DiagnosticReport the Task records for each LOINC code it imported, so a report the
+	 * LIS changed after the import is compared with it once per poll.
+	 */
+	private static Map<String, String> recordedReportsOf(Task openmrsTask) {
+		Map<String, String> reports = new HashMap<>();
+		openmrsTask.getOutput().forEach(out -> {
+			if (out.getValue() instanceof Reference && ((Reference) out.getValue()).hasReference()) {
+				String report = ((Reference) out.getValue()).getReferenceElement().getIdPart();
+				out.getType().getCoding().stream().filter(coding -> LOINC_SYSTEM.equals(coding.getSystem()))
+				        .forEach(coding -> reports.putIfAbsent(coding.getCode(), report));
+			}
+		});
+		return reports;
 	}
 	
 	private static Set<String> loincCodesOf(Task openmrsTask) {

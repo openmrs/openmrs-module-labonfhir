@@ -119,12 +119,58 @@ public class FetchTaskUpdatesImportTest {
 		lisReport("dr-hb", HAEMOGLOBIN);
 		Task openmrsTask = openmrsTask();
 		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(true);
 		
 		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
 		
 		assertFalse(outcome.imported);
 		assertFalse(outcome.failed);
 		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
+		verify(labOnFhirService, never()).replaceResults(any(), any(), any(), anyList());
+	}
+	
+	@Test
+	public void aRecordedReportWhoseResultsTheLisCorrectedIsReplaced() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		Task openmrsTask = openmrsTask();
+		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(false);
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
+		
+		assertTrue(outcome.imported);
+		assertFalse(outcome.failed);
+		verify(labOnFhirService).replaceResults(eq("mrs-hb"), any(), argThat(isReport("dr-hb")), anyList());
+		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
+		assertEquals(1, openmrsTask.getOutput().size());
+	}
+	
+	@Test
+	public void aReplacementThatFailsIsReadAgainByTheNextPoll() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		Task openmrsTask = openmrsTask();
+		openmrsTask.addOutput().setType(loinc(HAEMOGLOBIN)).setValue(new Reference("mrs-hb"));
+		when(labOnFhirService.holdsResults(eq("mrs-hb"), anyList())).thenReturn(false);
+		when(labOnFhirService.replaceResults(eq("mrs-hb"), any(), any(), anyList()))
+		        .thenThrow(new APIException("translation failed"));
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
+		
+		assertTrue(outcome.failed);
+		assertFalse(outcome.imported);
+	}
+	
+	@Test
+	public void aReportImportedEarlierInTheSamePollIsNotComparedOrReplaced() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		lisReport("dr-hb-again", HAEMOGLOBIN);
+		when(labOnFhirService.importDiagnosticReport(eq(OPENMRS_TASK_UUID), any(), any(), anyList()))
+		        .thenReturn(imported("mrs-hb", HAEMOGLOBIN));
+		
+		poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb", "dr-hb-again"), openmrsTask());
+		
+		verify(labOnFhirService, never()).holdsResults(any(), anyList());
+		verify(labOnFhirService, never()).replaceResults(any(), any(), any(), anyList());
 	}
 	
 	@Test
