@@ -12,7 +12,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +30,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.openmrs.Order;
 import org.openmrs.api.APIException;
+import org.openmrs.api.OrderService;
 import org.openmrs.module.fhir2.api.FhirTaskService;
 import org.openmrs.module.labonfhir.api.service.LabOnFhirService;
 
@@ -41,11 +45,20 @@ public class FetchTaskUpdatesImportTest {
 	
 	private static final String HAEMATOCRIT = "4544-3";
 	
+	private static final String ORDER_UUID = "d74a9a85-1c6e-4b2a-9f53-3c0e8f1b2a47";
+	
+	private static final long HOUR = 60L * 60L * 1000L;
+	
+	private static final Date NOW = new Date(1797700000000L);
+	
 	@Mock
 	private LabOnFhirService labOnFhirService;
 	
 	@Mock
 	private FhirTaskService taskService;
+	
+	@Mock
+	private OrderService orderService;
 	
 	private final Map<String, Bundle> lisReports = new HashMap<>();
 	
@@ -59,9 +72,15 @@ public class FetchTaskUpdatesImportTest {
 			Bundle fetchDiagnosticReport(String openelisDiagnosticReportUuid) {
 				return lisReports.get(openelisDiagnosticReportUuid);
 			}
+			
+			@Override
+			Date now() {
+				return NOW;
+			}
 		};
 		poll.setLabOnFhirService(labOnFhirService);
 		poll.setTaskService(taskService);
+		poll.orderService = orderService;
 	}
 	
 	@Test
@@ -134,20 +153,89 @@ public class FetchTaskUpdatesImportTest {
 		when(labOnFhirService.importDiagnosticReport(eq(OPENMRS_TASK_UUID), any(), argThat(isReport("dr-hct")), anyList()))
 		        .thenReturn(imported("mrs-hct", HAEMATOCRIT));
 		
-		assertFalse(poll.updateTasksInBundle(Collections.singletonList(completedLisTask("dr-hb", "dr-hct"))));
-		verify(taskService).update(eq(OPENMRS_TASK_UUID), argThat(task -> task.getOutput().size() == 1));
+		assertFalse(poll.updateTasksInBundle(Collections.singletonList(completedLisTask(hoursAgo(1), "dr-hb", "dr-hct"))));
 	}
 	
 	@Test
-	public void anImportedReportMovesThePollWindowAndCompletesTheTask() {
+	public void aTaskTheLisLastChangedOverADayAgoNoLongerHoldsTheWindow() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		when(taskService.get(OPENMRS_TASK_UUID)).thenReturn(openmrsTask());
+		when(labOnFhirService.importDiagnosticReport(any(), any(), any(), anyList()))
+		        .thenThrow(new APIException("translation failed"));
+		
+		assertTrue(poll.updateTasksInBundle(Collections.singletonList(completedLisTask(hoursAgo(25), "dr-hb"))));
+	}
+	
+	@Test
+	public void aFailingTaskWithNoLastUpdatedStillHoldsTheWindow() {
+		lisReport("dr-hb", HAEMOGLOBIN);
+		when(taskService.get(OPENMRS_TASK_UUID)).thenReturn(openmrsTask());
+		when(labOnFhirService.importDiagnosticReport(any(), any(), any(), anyList()))
+		        .thenThrow(new APIException("translation failed"));
+		
+		assertFalse(poll.updateTasksInBundle(Collections.singletonList(completedLisTask(null, "dr-hb"))));
+	}
+	
+	@Test
+	public void anImportedReportMovesThePollWindowAndTheImportAloneWritesTheCompletedTask() {
 		lisReport("dr-hb", HAEMOGLOBIN);
 		when(taskService.get(OPENMRS_TASK_UUID)).thenReturn(openmrsTask());
 		when(labOnFhirService.importDiagnosticReport(any(), any(), any(), anyList()))
 		        .thenReturn(imported("mrs-hb", HAEMOGLOBIN));
 		
-		assertTrue(poll.updateTasksInBundle(Collections.singletonList(completedLisTask("dr-hb"))));
-		verify(taskService).update(eq(OPENMRS_TASK_UUID),
-		    argThat(task -> task.getStatus() == Task.TaskStatus.COMPLETED && task.getOutput().size() == 1));
+		assertTrue(poll.updateTasksInBundle(Collections.singletonList(completedLisTask(hoursAgo(1), "dr-hb"))));
+		verify(labOnFhirService).importDiagnosticReport(eq(OPENMRS_TASK_UUID),
+		    argThat(task -> task.getStatus() == Task.TaskStatus.COMPLETED), any(), anyList());
+		verify(taskService, never()).update(any(), any());
+	}
+	
+	@Test
+	public void aLoincCodingAfterAnotherCodingIsImported() {
+		Bundle bundle = lisReport("dr-hb", HAEMOGLOBIN);
+		DiagnosticReport report = (DiagnosticReport) bundle.getEntryFirstRep().getResource();
+		CodeableConcept snomedFirst = new CodeableConcept();
+		snomedFirst.addCoding().setSystem("http://snomed.info/sct").setCode("441689006");
+		snomedFirst.addCoding().setSystem("http://loinc.org").setCode(HAEMOGLOBIN);
+		report.setCode(snomedFirst);
+		Task openmrsTask = openmrsTask();
+		openmrsTask.addOutput().setType(loinc(HAEMATOCRIT)).setValue(new Reference("mrs-hct"));
+		when(labOnFhirService.importDiagnosticReport(eq(OPENMRS_TASK_UUID), any(), any(), anyList()))
+		        .thenReturn(imported("mrs-hb", HAEMOGLOBIN));
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask);
+		
+		assertTrue(outcome.imported);
+		verify(labOnFhirService).importDiagnosticReport(eq(OPENMRS_TASK_UUID), any(), argThat(isReport("dr-hb")), anyList());
+	}
+	
+	@Test
+	public void aReportWithNoLoincCodingIsNotImported() {
+		Bundle bundle = lisReport("dr-hb", HAEMOGLOBIN);
+		CodeableConcept snomedOnly = new CodeableConcept();
+		snomedOnly.addCoding().setSystem("http://snomed.info/sct").setCode("441689006");
+		((DiagnosticReport) bundle.getEntryFirstRep().getResource()).setCode(snomedOnly);
+		
+		FetchTaskUpdates.ImportOutcome outcome = poll.updateOutput(OPENMRS_TASK_UUID, outputs("dr-hb"), openmrsTask());
+		
+		assertFalse(outcome.imported);
+		assertFalse(outcome.failed);
+		verify(labOnFhirService, never()).importDiagnosticReport(any(), any(), any(), anyList());
+	}
+	
+	@Test
+	public void eachAcceptedTaskGetsItsOwnOrderComment() {
+		Order order = new Order();
+		when(orderService.getOrderByUuid(ORDER_UUID)).thenReturn(order);
+		Task first = openmrsTask();
+		first.addBasedOn(new Reference("ServiceRequest/" + ORDER_UUID));
+		Task second = openmrsTask();
+		second.addBasedOn(new Reference("ServiceRequest/" + ORDER_UUID));
+		when(taskService.get(OPENMRS_TASK_UUID)).thenReturn(first, second);
+		
+		poll.updateTasksInBundle(Arrays.asList(acceptedLisTask(), acceptedLisTask()));
+		
+		verify(orderService, times(2)).updateOrderFulfillerStatus(order, Order.FulfillerStatus.IN_PROGRESS,
+		    "Update Order with remote fhir status : ACCEPTED", "");
 	}
 	
 	private Bundle lisReport(String id, String loincCode) {
@@ -188,15 +276,32 @@ public class FetchTaskUpdatesImportTest {
 		return task.getOutput();
 	}
 	
-	private static Bundle completedLisTask(String... reportIds) {
+	private static Bundle completedLisTask(Date lastUpdated, String... reportIds) {
 		Task lisTask = new Task();
 		lisTask.setId("lis-task");
 		lisTask.addIdentifier().setValue(OPENMRS_TASK_UUID);
 		lisTask.setStatus(Task.TaskStatus.COMPLETED);
 		lisTask.setOutput(outputs(reportIds));
+		if (lastUpdated != null) {
+			lisTask.getMeta().setLastUpdated(lastUpdated);
+		}
 		Bundle bundle = new Bundle();
 		bundle.addEntry().setResource(lisTask);
 		return bundle;
+	}
+	
+	private static Bundle acceptedLisTask() {
+		Task lisTask = new Task();
+		lisTask.setId("lis-task");
+		lisTask.addIdentifier().setValue(OPENMRS_TASK_UUID);
+		lisTask.setStatus(Task.TaskStatus.ACCEPTED);
+		Bundle bundle = new Bundle();
+		bundle.addEntry().setResource(lisTask);
+		return bundle;
+	}
+	
+	private static Date hoursAgo(int hours) {
+		return new Date(NOW.getTime() - hours * HOUR);
 	}
 	
 	private static org.mockito.ArgumentMatcher<DiagnosticReport> isReport(String id) {

@@ -65,6 +65,13 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	
 	private static String LOINC_SYSTEM = "http://loinc.org";
 	
+	private static final String STATUS_COMMENT = "Update Order with remote fhir status : ";
+	
+	/**
+	 * How long after the LIS last changed a Task the poll keeps reading it again for a failed import.
+	 */
+	static final long RETRY_HOURS = 24;
+	
 	@Autowired
 	private LabOnFhirConfig config;
 	
@@ -191,14 +198,16 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	/**
 	 * Applies the LIS Tasks to their OpenMRS Tasks.
 	 *
-	 * @return whether the next poll may start after this one: something was updated and no result
-	 *         import failed. A failed import keeps the window, so the next poll reads that Task again
-	 *         and imports what is missing; reports already recorded on a Task are skipped.
+	 * @return whether the next poll may start after this one: something was updated or given up, and no
+	 *         result import failed for a Task the LIS changed in the last {@link #RETRY_HOURS} hours.
+	 *         Such a failure keeps the window, so the next poll reads that Task again and imports what
+	 *         is missing; reports already recorded on a Task are skipped. A Task the LIS last changed
+	 *         earlier is given up and logged, and comes back when the LIS changes it.
 	 */
 	Boolean updateTasksInBundle(List<Bundle> taskBundles) {
 		Boolean tasksUpdated = false;
 		boolean importFailed = false;
-		String commentText = "Update Order with remote fhir status : ";
+		boolean gaveUp = false;
 		for (Bundle bundle : taskBundles) {
 			for (Iterator tasks = bundle.getEntry().iterator(); tasks.hasNext();) {
 				String openmrsTaskUuid = null;
@@ -224,33 +233,37 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 							        ? updateOutput(openmrsTaskUuid, openelisTask.getOutput(), openmrsTask)
 							        : new ImportOutcome();
 							if (outcome.imported) {
-								taskService.update(openmrsTaskUuid, openmrsTask);
 								tasksUpdated = true;
 							}
-							importFailed = importFailed || outcome.failed;
+							if (outcome.failed && stillRetried(openelisTask)) {
+								importFailed = true;
+							} else if (outcome.failed) {
+								gaveUp = true;
+								log.error("Task " + openmrsTaskUuid
+								        + " still has reports that could not be imported, and the LIS "
+								        + "last changed it more than " + RETRY_HOURS
+								        + " hours ago, so the poll stops reading " + "it again until the LIS changes it");
+							}
 						}
 						
 						if (openelisTask.getStatus().toString().equals(TaskStatus.REJECTED.toString())) {
 							openmrsTask.setStatus(openelisTask.getStatus());
-							commentText = commentText + TaskStatus.REJECTED.toString();
 							setOrderStatus(openmrsTask.getBasedOn(), openelisTask.getStatus().toCode(),
-							    Order.FulfillerStatus.EXCEPTION, commentText);
+							    Order.FulfillerStatus.EXCEPTION, STATUS_COMMENT + openelisTask.getStatus().toString());
 							tasksUpdated = true;
 						}
 						
 						if (openelisTask.getStatus().toString().equals(TaskStatus.CANCELLED.toString())) {
 							openmrsTask.setStatus(openelisTask.getStatus());
-							commentText = commentText + TaskStatus.CANCELLED.toString();
 							setOrderStatus(openmrsTask.getBasedOn(), openelisTask.getStatus().toCode(),
-							    Order.FulfillerStatus.EXCEPTION, commentText);
+							    Order.FulfillerStatus.EXCEPTION, STATUS_COMMENT + openelisTask.getStatus().toString());
 							tasksUpdated = true;
 						}
 						
 						if (openelisTask.getStatus().toString().equals(TaskStatus.ACCEPTED.toString())) {
 							openmrsTask.setStatus(openelisTask.getStatus());
-							commentText = commentText + TaskStatus.ACCEPTED.toString();
 							setOrderStatus(openmrsTask.getBasedOn(), openelisTask.getStatus().toCode(),
-							    Order.FulfillerStatus.IN_PROGRESS, commentText);
+							    Order.FulfillerStatus.IN_PROGRESS, STATUS_COMMENT + openelisTask.getStatus().toString());
 							tasksUpdated = true;
 						}
 					}
@@ -260,7 +273,16 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 				}
 			}
 		}
-		return tasksUpdated && !importFailed;
+		return (tasksUpdated || gaveUp) && !importFailed;
+	}
+	
+	/**
+	 * Whether a Task with a failed import is read again by the next poll: the LIS changed it in the
+	 * last {@link #RETRY_HOURS} hours, or it carries no last change time.
+	 */
+	private boolean stillRetried(Task openelisTask) {
+		Date lastUpdated = openelisTask.getMeta().getLastUpdated();
+		return lastUpdated == null || now().getTime() - lastUpdated.getTime() < RETRY_HOURS * 60L * 60L * 1000L;
 	}
 	
 	private void setOrderNumberFromLIS(List<Reference> basedOn) {
@@ -296,9 +318,10 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 	}
 	
 	/**
-	 * Imports each LOINC-coded DiagnosticReport the LIS Task names that the OpenMRS Task does not
-	 * already record, each on its own: one that fails is logged and leaves nothing behind, and the
-	 * others still import. A code imported earlier in the same list is not imported again.
+	 * Imports each DiagnosticReport the LIS Task names that carries a LOINC coding, in any position,
+	 * the OpenMRS Task does not already record, each on its own: one that fails is logged and leaves
+	 * nothing behind, and the others still import. A code imported earlier in the same list is not
+	 * imported again. Each report left out is logged with the reason.
 	 */
 	ImportOutcome updateOutput(String openmrsTaskUuid, List<Task.TaskOutputComponent> output, Task openmrsTask) {
 		Set<String> importedLoincCodes = loincCodesOf(openmrsTask);
@@ -309,15 +332,21 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 				Bundle diagnosticReportBundle = fetchDiagnosticReport(openelisDiagnosticReportUuid);
 				DiagnosticReport diagnosticReport = (DiagnosticReport) diagnosticReportBundle.getEntryFirstRep()
 				        .getResource();
-				Coding diagnosticReportCode = diagnosticReport.getCode().getCodingFirstRep();
-				if (!LOINC_SYSTEM.equals(diagnosticReportCode.getSystem())
-				        || importedLoincCodes.contains(diagnosticReportCode.getCode())) {
+				String loincCode = loincCodeOf(diagnosticReport);
+				if (loincCode == null) {
+					log.warn("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
+					        + " has no LOINC coding, so it is not imported");
+					continue;
+				}
+				if (importedLoincCodes.contains(loincCode)) {
+					log.warn("DiagnosticReport/" + openelisDiagnosticReportUuid + " for Task " + openmrsTaskUuid
+					        + " has LOINC " + loincCode + ", which this Task already imported, so it is not imported again");
 					continue;
 				}
 				DiagnosticReport imported = labOnFhirService.importDiagnosticReport(openmrsTaskUuid, openmrsTask,
 				    diagnosticReport, observationsOf(diagnosticReportBundle));
 				openmrsTask.addOutput(LabOnFhirServiceImpl.outputFor(imported));
-				importedLoincCodes.add(diagnosticReportCode.getCode());
+				importedLoincCodes.add(loincCode);
 				outcome.imported = true;
 			}
 			catch (Exception e) {
@@ -328,6 +357,11 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			}
 		}
 		return outcome;
+	}
+	
+	/** The time the poll runs at. */
+	Date now() {
+		return new Date();
 	}
 	
 	/** The LIS DiagnosticReport with its Observations and subject. */
@@ -346,6 +380,15 @@ public class FetchTaskUpdates extends AbstractTask implements ApplicationContext
 			}
 		}
 		return observations;
+	}
+	
+	private static String loincCodeOf(DiagnosticReport diagnosticReport) {
+		for (Coding coding : diagnosticReport.getCode().getCoding()) {
+			if (LOINC_SYSTEM.equals(coding.getSystem()) && coding.hasCode()) {
+				return coding.getCode();
+			}
+		}
+		return null;
 	}
 	
 	private static Set<String> loincCodesOf(Task openmrsTask) {
